@@ -1,0 +1,13 @@
+# Script output / exports
+*.csv
+*.html
+*.log
+*.xlsx
+*.json
+
+# Editor
+.vscode/
+
+# Secrets and certificates
+*secret*
+*.pfx
