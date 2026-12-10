@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Read-only check for NemesIIS (CVE-2026-142748) and iis2bleed (CVE-2026-145705) on an IIS server:
-    patch status plus traces of exploitation in the IIS and HTTPERR logs.
+    Read-only check for NemesIIS (CVE-2026-142748), iis2bleed (CVE-2026-145705) and the IIS
+    out-of-band fix CVE-2026-105519 on an IIS server: patch status plus traces of exploitation
+    in the IIS and HTTPERR logs.
 
 .DESCRIPTION
     Changes nothing on the server. Detail results are written to -OutputPath so you can collect them
@@ -9,16 +10,19 @@
 
     Checks:
       - OS build, .NET Framework version, System.Web.dll version, pending reboot
-      - December 2026 patch status for both CVEs (CU build + .NET KB per OS/.NET version)
+      - December 2026 patch status: .NET update (8 Dec), cumulative update (8 Dec), IIS out-of-band update (10 Dec)
+      - Whether the NemesIIS fix was switched off again (opt-out switches in config files or registry)
       - Log folders read from applicationHost.config (no WebAdministration module needed)
       - NemesIIS request patterns in the IIS logs since -Since, grouped per source IP and status
       - Hits in the HTTPERR logs (rejected by HTTP.sys before reaching ASP.NET)
-      - New or changed .aspx/.ashx/.asmx/.asp files in the web roots and new files in Temporary ASP.NET Files
+      - New or changed .aspx/.ashx/.asmx/.asp files in the web roots, new files in Temporary ASP.NET Files
+        and compiled exploit leftovers (default.aspx.*.compiled)
 
     Runs in Windows PowerShell 5.1, as administrator or SYSTEM.
 
 .PARAMETER Since
-    Start date for the log and file checks. Default: 2026-12-08 (patch release).
+    Start date for the log and file checks. Default: 2026-12-02, the day NemesIIS was reported
+    to Microsoft, which leaves some margin before the patch and the first exploitation.
 
 .PARAMETER ExcludeCidr
     IPv4 ranges to leave out, for example your own vulnerability scanner.
@@ -31,22 +35,39 @@
 .EXAMPLE
     .\Test-NemesIIS.ps1 -Since 2026-11-01 -ExcludeCidr 203.0.113.0/24
 .EXAMPLE
-    Invoke-Command -ComputerName web01 -FilePath .\Test-NemesIIS.ps1 -ArgumentList '2026-12-08'
+    Invoke-Command -ComputerName web01 -FilePath .\Test-NemesIIS.ps1 -ArgumentList '2026-12-02'
 .EXAMPLE
     Defender Live Response (upload to the library first):
-      run Test-NemesIIS.ps1 -parameters "-Since 2026-12-08"
+      run Test-NemesIIS.ps1 -parameters "-Since 2026-12-02"
       getfile C:\ProgramData\NemesIIS-Check\hits.csv
 #>
 param(
-    [string]$Since = '2026-12-08',
+    [string]$Since = '2026-12-02',
     [string[]]$ExcludeCidr = @(),
     [string]$OutputPath = 'C:\ProgramData\NemesIIS-Check'
 )
+$ExcludeCidr = @($ExcludeCidr -split ',' | Where-Object { $_ })   # also accepts '192.0.2.0/24,198.51.100.0/24'
+
+# In 32-bit PowerShell System32\inetsrv is redirected away (WOW64): restart in 64-bit
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    $ps64 = "$env:windir\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    if (Test-Path $ps64) {
+        $a = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,'-Since',$Since,'-OutputPath',$OutputPath)
+        if ($ExcludeCidr) { $a += '-ExcludeCidr'; $a += ($ExcludeCidr -join ',') }
+        & $ps64 @a; return
+    }
+}
+# Without admin rights inetsrv\config is unreadable and IIS looks absent
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host "Run PowerShell as administrator - without admin rights the result is not reliable." -ForegroundColor Red
+    return
+}
 
 $ErrorActionPreference = 'SilentlyContinue'
 $sinceDt = [datetime]$Since
 $null    = New-Item -ItemType Directory -Path $OutputPath -Force
-$pattern = 'winsxs|aspnet_webadmin|\(X\(|%E2%80%9[89CD]|%E2%80%A8|%EF%BC%8[27]'
+# IIS can log the quotes URL-encoded or already decoded, so both forms are matched
+$pattern = 'winsxs|aspnet_webadmin|\(X\(|/\.\.\./|%E2%80%9[89CD]|%E2%80%A[89]|%EF%BC%8[27]|[\u2018\u2019\u201C\u201D\u2028\u2029\uFF02\uFF07]'
 
 function Test-InCidr([string]$Ip, [string[]]$Cidrs) {
     $addr = $null
@@ -108,11 +129,58 @@ if ($pend) { $http += ' - REBOOT PENDING'; $dotnet += ' - REBOOT PENDING' }
 "iis2bleed      : $http"
 "NemesIIS       : $dotnet"
 
+# CVE-2026-105519 - IIS out-of-band update 10 December 2026 (cumulative, includes the 8 December CU)
+$minOob = @{ 14393 = 9784; 17763 = 9625; 20348 = 6019; 26100 = 34034 }
+$hotOob = ($build -eq 26100 -and $ubr -ge 33922 -and $ubr -lt 34000)   # Server 2025 Hotpatch (KB5143588)
+$oob = if (-not $minOob.ContainsKey($build)) { 'UNKNOWN OS - check manually' }
+       elseif ($ubr -ge $minOob[$build] -or $hotOob) { 'PATCHED' }
+       else { "NOT PATCHED (build $build.$ubr, need $build.$($minOob[$build]))" }
+if ($pend) { $oob += ' - REBOOT PENDING' }
+"CVE-2026-105519: $oob"
+
+# Was the NemesIIS fix switched off again? Checked on the actual value, comments are ignored.
+# Unsafe: DoNotSanitizeCodeDomPragmaFileName=true, UseLegacySuspiciousPhysicalPathCheck=true,
+#         aspnet:RestoreAggressiveCookielessPathRemoval=true, aspnet:CookielessStrictMatchRemoval=false
+$unsafeTrue = 'Switch.System.CodeDom.Compiler.DoNotSanitizeCodeDomPragmaFileName', 'Switch.System.Web.UseLegacySuspiciousPhysicalPathCheck'
+function Get-OptOutHits([string]$Path) {
+    $out = @()
+    try { [xml]$x = Get-Content $Path -Raw -ErrorAction Stop } catch { return $out }
+    foreach ($n in $x.SelectNodes("//*[local-name()='AppContextSwitchOverrides']")) {
+        foreach ($pair in ($n.GetAttribute('value') -split ';')) {
+            $k, $v = $pair -split '=', 2
+            if ($k -and $v -and $k.Trim() -in $unsafeTrue -and $v.Trim() -eq 'true') { $out += "$Path : $($k.Trim())=true" }
+        }
+    }
+    foreach ($n in $x.SelectNodes("//*[local-name()='appSettings']/*[local-name()='add']")) {
+        $k = $n.GetAttribute('key'); $v = $n.GetAttribute('value')
+        if ($k -eq 'aspnet:RestoreAggressiveCookielessPathRemoval' -and $v -eq 'true')  { $out += "$Path : $k=true" }
+        if ($k -eq 'aspnet:CookielessStrictMatchRemoval'          -and $v -eq 'false') { $out += "$Path : $k=false" }
+        # AppContext switch set through appSettings: <add key="AppContext.SetSwitch:Switch.System..." value="true" />
+        if ($k -like 'AppContext.SetSwitch:*' -and $k.Substring(21) -in $unsafeTrue -and $v -eq 'true') { $out += "$Path : $k=true" }
+    }
+    $out
+}
+$cfgFiles = foreach ($fw in 'Framework','Framework64') {
+    "$env:windir\Microsoft.NET\$fw\v4.0.30319\Config\machine.config"
+    "$env:windir\Microsoft.NET\$fw\v4.0.30319\Config\web.config"
+    "$env:windir\Microsoft.NET\$fw\v4.0.30319\aspnet.config"
+}
+$optHits = @($cfgFiles | Where-Object { Test-Path $_ } | ForEach-Object { Get-OptOutHits $_ })
+foreach ($rk in 'HKLM:\SOFTWARE\Microsoft\.NETFramework\AppContext', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\AppContext') {
+    $rp = Get-ItemProperty $rk
+    if ($rp) { $optHits += @($rp.PSObject.Properties | Where-Object { $_.Name -in $unsafeTrue -and "$($_.Value)" -eq 'true' } | ForEach-Object { "$rk : $($_.Name) = $($_.Value)" }) }
+}
+
 # --- Log folders from applicationHost.config -------------------------------------
 $cfgPath = "$env:windir\System32\inetsrv\config\applicationHost.config"
-if (-not (Test-Path $cfgPath)) { "IIS            : not installed - done"; return }
+if (-not (Test-Path $cfgPath)) { "IIS            : NOT INSTALLED - NemesIIS, iis2bleed and CVE-2026-105519 do not apply"; "=== Done ==="; return }
 [xml]$cfg = Get-Content $cfgPath -Raw
 $sites = $cfg.configuration.'system.applicationHost'.sites
+$optHits += @($sites.site | ForEach-Object { $_.application } | ForEach-Object { $_.virtualDirectory } |
+    ForEach-Object { Join-Path ([Environment]::ExpandEnvironmentVariables($_.physicalPath)) 'web.config' } |
+    Where-Object { Test-Path $_ } | Sort-Object -Unique | ForEach-Object { Get-OptOutHits $_ })
+"Fix disabled   : $(if ($optHits) { "YES - $($optHits.Count) hit(s), treat this server as UNPATCHED" } else { 'no' })"
+$optHits | Select-Object -First 5 | ForEach-Object { "  $_" }
 $dirs  = @()
 $def   = $sites.siteDefaults.logFile.directory
 $dirs += if ($def) { $def } else { '%SystemDrive%\inetpub\logs\LogFiles' }
@@ -121,12 +189,19 @@ $dirs = $dirs | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) }
 "Log folders    : $($dirs -join '; ')"
 
 # --- IIS logs ----------------------------------------------------------------------
-# LastWriteTime of an open log file is not updated reliably, so it is only used as a coarse filter
-$files = $dirs | ForEach-Object { Get-ChildItem $_ -Recurse -File -Filter '*.log' } | Where-Object LastWriteTime -ge $sinceDt.AddDays(-1)
+# LastWriteTime of an open log file is not updated reliably, so files are selected by the date in the name
+# (u_exYYMMDD / u_exYYMMDDHH). Files without a date in the name (size-based rollover) are always read;
+# every line is filtered on its own timestamp further down.
+$files = $dirs | ForEach-Object { Get-ChildItem $_ -Recurse -File -Filter '*.log' } | Where-Object {
+    if ($_.Name -match '^u_ex(\d{6})') {
+        $d = [datetime]::MinValue
+        if ([datetime]::TryParseExact($Matches[1], 'yyMMdd', $null, 'None', [ref]$d)) { $d -ge $sinceDt.Date.AddDays(-1) } else { $true }
+    } else { $true }
+}
 "Log files      : $(@($files).Count) (since $Since)"
 
 $hits = foreach ($f in $files) {
-    $m = Select-String -Path $f.FullName -Pattern $pattern
+    $m = Select-String -Path $f.FullName -Pattern $pattern -Encoding UTF8
     if (-not $m) { continue }
     $hdr = Select-String -Path $f.FullName -Pattern '^#Fields:' | Select-Object -Last 1
     if (-not $hdr) { continue }
@@ -170,10 +245,13 @@ if ($hits) {
 }
 
 # --- HTTPERR -------------------------------------------------------------------------
-$he = Get-ChildItem "$env:windir\System32\LogFiles\HTTPERR" -File -Filter '*.log' | Where-Object LastWriteTime -ge $sinceDt |
-      Select-String -Pattern $pattern | Where-Object {
-          $ip = ($_.Line -split ' ')[2]
-          -not ($ExcludeCidr -and (Test-InCidr $ip $ExcludeCidr)) }
+# HTTPERR rolls on size (httperr1.log, httperr2.log ...), so every file is read and each line filtered on its own date
+$he = Get-ChildItem "$env:windir\System32\LogFiles\HTTPERR" -File -Filter '*.log' |
+      Select-String -Pattern $pattern -Encoding UTF8 | Where-Object {
+          $f  = $_.Line -split ' '
+          $dt = [datetime]::MinValue
+          $inRange = [datetime]::TryParse("$($f[0]) $($f[1])", [ref]$dt) -and $dt -ge $sinceDt
+          $inRange -and -not ($ExcludeCidr -and (Test-InCidr $f[2] $ExcludeCidr)) }
 "HTTPERR        : $(@($he).Count) hits (rejected by HTTP.sys, never reached ASP.NET)"
 
 # --- Traces on disk ----------------------------------------------------------------------
@@ -187,6 +265,13 @@ $web = $roots | Where-Object { $_ -and (Test-Path $_) -and $_ -notmatch $skip } 
        ForEach-Object { Get-ChildItem $_ -Recurse -File -Include *.aspx,*.ashx,*.asmx,*.asp } |
        Where-Object { $_.LastWriteTime -ge $sinceDt -or $_.CreationTime -ge $sinceDt }
 "Temp ASP.NET   : $(@($tmp).Count) new files since $Since"
+$compiled = Get-ChildItem "$env:windir\Microsoft.NET\Framework*\v4.0.30319\Temporary ASP.NET Files\root" -Recurse -File -Filter 'default.aspx.*.compiled'
+$dwsRoot = $sites.site | Where-Object name -eq 'Default Web Site' | ForEach-Object { $_.application } | Where-Object path -eq '/' |
+           ForEach-Object { $_.virtualDirectory } | Where-Object path -eq '/' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.physicalPath) }
+$legitRoot = $dwsRoot -and (Test-Path (Join-Path $dwsRoot 'default.aspx'))
+$note = if (-not $compiled) { '' } elseif ($legitRoot) { ' - Default Web Site has its own default.aspx, these can be legitimate: compare the timestamps with the IIS log' } else { ' - no default.aspx in the root of Default Web Site: likely leftover of a successful exploit' }
+"Leftovers      : $(@($compiled).Count) default.aspx.*.compiled under Temporary ASP.NET Files\root$note"
+$compiled | Select-Object -First 5 | ForEach-Object { "  $($_.LastWriteTime)  $($_.FullName)" }
 "Web scripts    : $(@($web).Count) new/changed since $Since"
 if ($tmp) { $tmp | Select-Object LastWriteTime, FullName | Export-Csv "$OutputPath\temp-aspnet.csv" -NoTypeInformation -Encoding UTF8 }
 if ($web) {
